@@ -1,0 +1,64 @@
+#cloud-config
+# Coffeehouse Cinema screening render server, set up in one paste.
+#
+# Paste this whole file into the "Cloud config" box when creating the server in the
+# Hetzner Cloud console. It installs Docker, builds the worker, starts it, and puts
+# Caddy in front of it for automatic HTTPS. Nothing has to be typed on the server.
+#
+# Replace every CHANGE_ME before pasting. The full walkthrough is in DEPLOY.md.
+
+package_update: true
+packages:
+  - docker.io
+  - git
+  - curl
+  - ca-certificates
+
+write_files:
+  # Everything the worker is told. Kept out of the image, so updating the code never
+  # touches these values.
+  - path: /opt/chc/.env
+    owner: root:root
+    permissions: '0600'
+    content: |
+      APP_BASE_URL=https://coffeehousecinemaos.com
+      RENDER_WORKER_SECRET=CHANGE_ME_SHARED_SECRET
+      R2_ENDPOINT=https://CHANGE_ME_ACCOUNT_ID.r2.cloudflarestorage.com
+      R2_BUCKET=chc-screening-masters
+      R2_ACCESS_KEY_ID=CHANGE_ME
+      R2_SECRET_ACCESS_KEY=CHANGE_ME
+      DATA_DIR=/data
+
+  # The public address the app calls. Change it here if you use a different name.
+  - path: /opt/chc/Caddyfile
+    content: |
+      render.coffeehousecinemaos.com {
+        reverse_proxy 127.0.0.1:8080
+      }
+
+runcmd:
+  # Working space for the render itself: the downloaded source films, the per-element
+  # segments and the finished master. The server's own disk is big enough, so no
+  # separate volume is needed.
+  - mkdir -p /srv/render /opt/chc
+
+  # The worker code, from the repository made in Step 1 of DEPLOY.md.
+  - git clone --depth 1 https://github.com/ellis-chc/chc-render-worker.git /opt/chc/src
+  - docker build -f /opt/chc/src/worker/Dockerfile -t chc-render /opt/chc/src
+
+  # Only Caddy can reach the worker: it listens on the loopback address, never the
+  # open internet.
+  - docker run -d --name chc-render --restart unless-stopped -p 127.0.0.1:8080:8080 --env-file /opt/chc/.env -v /srv/render:/data chc-render
+
+  # Caddy, for a real certificate and HTTPS with nothing to renew by hand.
+  - apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
+  - curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  - curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
+  - apt-get update
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+  - install -m 644 /opt/chc/Caddyfile /etc/caddy/Caddyfile
+  - systemctl restart caddy
+
+  # A first answer, written to the boot log. The certificate can take a few minutes
+  # longer, because it waits for the name to point at this server.
+  - curl -fsS http://127.0.0.1:8080/health
